@@ -197,6 +197,35 @@ public abstract class Action implements GraphSourceItem {
     private static final Logger logger = Logger.getLogger(Action.class.getName());
 
     /**
+     * Container nesting of the script translation running on this thread.
+     *
+     * <p>A container (function, with, try) whose translation overflows the
+     * stack becomes an error comment and the rest of the script is still
+     * translated. Upstream catches the overflow around the innermost container,
+     * a few frames below the stack limit, so the next container translated from
+     * there overflows too and logs another full stack trace. On deeply nested
+     * scripts that repeats for as long as the job is allowed to run: hundreds
+     * of thousands of overflows per script were seen, and the export never
+     * finished. Handling an overflow that close to the limit is unsafe anyway:
+     * logging it or building the error comment can overflow again, and a class
+     * first initialized there stays unusable for the rest of the JVM.
+     *
+     * <p>So an overflow unwinds to the outermost container, whose body becomes
+     * the error comment, logged once from a shallow stack; the script continues
+     * after it.
+     */
+    private static final class StackOverflowState {
+
+        /**
+         * Container bodies enclosing the current point; zero at the script's
+         * own level.
+         */
+        int containerDepth;
+    }
+
+    private static final ThreadLocal<StackOverflowState> STACK_OVERFLOW_STATE = ThreadLocal.withInitial(StackOverflowState::new);
+
+    /**
      * Gets the line offset.
      *
      * @return Line offset
@@ -1085,6 +1114,11 @@ public abstract class Action implements GraphSourceItem {
     public static List<GraphTargetItem> actionsToTree(Set<String> usedDeobfuscations, boolean needsUninitializedClassFieldsDetection, Map<String, Map<String, Trait>> uninitializedClassTraits, boolean insideDoInitAction, boolean insideFunction, HashMap<Integer, String> regNames, HashMap<String, GraphTargetItem> variables, HashMap<String, GraphTargetItem> functions, List<Action> actions, int version, int staticOperation, String path, String charset) throws InterruptedException {
         HashMap<String, GraphTargetItem> variablesBackup = new LinkedHashMap<>(variables);
         HashMap<String, GraphTargetItem> functionsBackup = new LinkedHashMap<>(functions);
+        //A script is translated from its own outermost level; restore whatever
+        //translation this thread may have been inside of.
+        StackOverflowState overflow = STACK_OVERFLOW_STATE.get();
+        int outerContainerDepth = overflow.containerDepth;
+        overflow.containerDepth = 0;
         try {
             return ActionGraph.translateViaGraph(usedDeobfuscations, needsUninitializedClassFieldsDetection, uninitializedClassTraits, null, insideDoInitAction, insideFunction, regNames, variables, functions, crippleActionsClassHeader(actions, needsUninitializedClassFieldsDetection, charset, path), version, staticOperation, path, charset, 0);
         } catch (SecondPassException spe) {
@@ -1093,6 +1127,8 @@ public abstract class Action implements GraphSourceItem {
             functions.clear();
             functions.putAll(functionsBackup);
             return ActionGraph.translateViaGraph(usedDeobfuscations, needsUninitializedClassFieldsDetection, uninitializedClassTraits, spe.getData(), insideDoInitAction, insideFunction, regNames, variables, functions, actions, version, staticOperation, path, charset, 0);
+        } finally {
+            overflow.containerDepth = outerContainerDepth;
         }
     }
     
@@ -1309,6 +1345,7 @@ public abstract class Action implements GraphSourceItem {
                         continue;
                     }
                     List<GraphTargetItem> out;
+                    StackOverflowState overflow = STACK_OVERFLOW_STATE.get();
                     try {
                         HashMap<Integer, String> regNames = cnt.getRegNames();
                         if (action instanceof ActionWith || action instanceof ActionTry) {
@@ -1319,13 +1356,22 @@ public abstract class Action implements GraphSourceItem {
                             }
                         }
                         int startIp = adr2ip(actions, endAddr);
-                        try {                            
-                            out = ActionGraph.translateViaGraph(usedDeobfuscations, graph.doesNeedUninitializedClassFieldsDetection(), graph.getUninitializedClassTraits(), null, insideDoInitAction, true, regNames, variables2, functions, actions.subList(0, adr2ip(actions, endAddr + size)), version, staticOperation, path + (cntName == null ? "" : "/" + cntName), charset, startIp);
-                        } catch (SecondPassException spe) {
-                            variables2 = prepareVariables(cnt, variables);
-                            out = ActionGraph.translateViaGraph(usedDeobfuscations, graph.doesNeedUninitializedClassFieldsDetection(), graph.getUninitializedClassTraits(), spe.getData(), insideDoInitAction, true, regNames, variables2, functions, actions.subList(0, adr2ip(actions, endAddr + size)), version, staticOperation, path + (cntName == null ? "" : "/" + cntName), charset, startIp);
+                        overflow.containerDepth++;
+                        try {
+                            try {
+                                out = ActionGraph.translateViaGraph(usedDeobfuscations, graph.doesNeedUninitializedClassFieldsDetection(), graph.getUninitializedClassTraits(), null, insideDoInitAction, true, regNames, variables2, functions, actions.subList(0, adr2ip(actions, endAddr + size)), version, staticOperation, path + (cntName == null ? "" : "/" + cntName), charset, startIp);
+                            } catch (SecondPassException spe) {
+                                variables2 = prepareVariables(cnt, variables);
+                                out = ActionGraph.translateViaGraph(usedDeobfuscations, graph.doesNeedUninitializedClassFieldsDetection(), graph.getUninitializedClassTraits(), spe.getData(), insideDoInitAction, true, regNames, variables2, functions, actions.subList(0, adr2ip(actions, endAddr + size)), version, staticOperation, path + (cntName == null ? "" : "/" + cntName), charset, startIp);
+                            }
+                        } finally {
+                            overflow.containerDepth--;
                         }
                     } catch (OutOfMemoryError | TranslateException | StackOverflowError ex) {
+                        if (ex instanceof StackOverflowError && overflow.containerDepth > 0) {
+                            //A few frames from the stack limit: unwind to the outermost container.
+                            throw (StackOverflowError) ex;
+                        }
                         logger.log(Level.SEVERE, "Decompilation error in: " + path, ex);
                         if (ex instanceof OutOfMemoryError) {
                             Helper.freeMem();
